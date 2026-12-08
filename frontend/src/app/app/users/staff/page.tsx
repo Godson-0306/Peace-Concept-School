@@ -26,6 +26,7 @@ type Staff = {
     email: string;
     username?: string;
     account_type: string;
+    is_active?: boolean;
   };
 };
 
@@ -215,7 +216,14 @@ export default function UsersStaffPage() {
                     <td className="px-5 py-3.5">
                       <StaffAvatar member={member} />
                     </td>
-                    <td className="px-5 py-3.5 font-semibold">{member.full_name}</td>
+                    <td className="px-5 py-3.5 font-semibold">
+                      {member.full_name}
+                      {member.user?.is_active === false ? (
+                        <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                          Inactive
+                        </span>
+                      ) : null}
+                    </td>
                     <td className="px-5 py-3.5 text-[var(--muted)]">
                       {member.user?.username || "—"}
                     </td>

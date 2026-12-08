@@ -6,7 +6,14 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from academics.models import AcademicSession, ClassArm, ClassLevel, Subject, Term
+from academics.models import (
+    AcademicSession,
+    ClassArm,
+    ClassLevel,
+    Subject,
+    TeacherAssignment,
+    Term,
+)
 from accounts.models import AccountType, PositionAssignment, PositionType, StaffProfile, StudentProfile, User
 from assessments.models import AssessmentScore, AttendanceRecord
 from assessments.views import results_visible_for_student
@@ -57,6 +64,138 @@ class SchoolFixtureMixin:
             class_arm=self.arm,
             gender="male",
         )
+
+
+class StudentListAccessTests(SchoolFixtureMixin, TestCase):
+    def test_subject_teacher_sees_only_assigned_class_students(self):
+        other_level = ClassLevel.objects.create(name="SS1", order=20)
+        other_arm = ClassArm.objects.create(class_level=other_level, name="B")
+        other_user = User.objects.create_user(
+            email="ss-student@test.local",
+            password="StudentPass123!",
+            username="PCS025998",
+            account_type=AccountType.STUDENT,
+            must_change_password=False,
+        )
+        other_student = StudentProfile.objects.create(
+            user=other_user,
+            student_id="PCS025998",
+            full_name="Other Student",
+            admission_year=2025,
+            class_arm=other_arm,
+            gender="female",
+        )
+        teacher = User.objects.create_user(
+            email="maths@test.local",
+            password="TeacherPass123!",
+            username="maths_teacher",
+            account_type=AccountType.TEACHER,
+            must_change_password=False,
+        )
+        staff = StaffProfile.objects.create(user=teacher, full_name="Maths Teacher")
+        TeacherAssignment.objects.create(
+            staff=staff,
+            class_arm=self.arm,
+            subject=self.subject,
+            session=self.session,
+            is_active=True,
+        )
+
+        self.client.force_authenticate(user=teacher)
+        own = self.client.get("/api/students/", {"class_arm": self.arm.id})
+        self.assertEqual(own.status_code, 200)
+        own_ids = [row["id"] for row in own.data["results"]]
+        self.assertIn(self.student.id, own_ids)
+
+        other = self.client.get("/api/students/", {"class_arm": other_arm.id})
+        self.assertEqual(other.status_code, 200)
+        other_ids = [row["id"] for row in other.data["results"]]
+        self.assertNotIn(other_student.id, other_ids)
+
+    def test_teacher_without_assignment_sees_no_students(self):
+        teacher = User.objects.create_user(
+            email="unassigned@test.local",
+            password="TeacherPass123!",
+            username="unassigned_teacher",
+            account_type=AccountType.TEACHER,
+            must_change_password=False,
+        )
+        StaffProfile.objects.create(user=teacher, full_name="Unassigned Teacher")
+        self.client.force_authenticate(user=teacher)
+        res = self.client.get("/api/students/", {"class_arm": self.arm.id})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["results"], [])
+
+
+class StaffAccountAccessTests(SchoolFixtureMixin, TestCase):
+    def _teacher(self, username="maths_teacher"):
+        teacher = User.objects.create_user(
+            email=f"{username}@test.local",
+            password="TeacherPass123!",
+            username=username,
+            account_type=AccountType.TEACHER,
+            must_change_password=False,
+        )
+        staff = StaffProfile.objects.create(user=teacher, full_name="Maths Teacher")
+        TeacherAssignment.objects.create(
+            staff=staff,
+            class_arm=self.arm,
+            subject=self.subject,
+            session=self.session,
+            is_active=True,
+        )
+        AssessmentScore.objects.create(
+            student=self.student,
+            subject=self.subject,
+            term=self.term,
+            class_arm=self.arm,
+            ca1=Decimal("10"),
+            entered_by=teacher,
+        )
+        return teacher, staff
+
+    def test_admin_can_deactivate_and_reactivate_staff(self):
+        teacher, staff = self._teacher()
+        self.client.force_authenticate(user=self.admin)
+        off = self.client.patch(f"/api/staff/{staff.id}/", {"is_active": False}, format="json")
+        self.assertEqual(off.status_code, 200)
+        teacher.refresh_from_db()
+        self.assertFalse(teacher.is_active)
+        self.assertTrue(staff.assignments.filter(is_active=True).exists())
+        self.assertTrue(AssessmentScore.objects.filter(entered_by=teacher).exists())
+
+        self.client.force_authenticate(user=teacher)
+        login = self.client.post(
+            "/api/auth/login/",
+            {"portal": "staff", "identifier": teacher.username, "password": "TeacherPass123!"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, 400)
+
+        self.client.force_authenticate(user=self.admin)
+        on = self.client.patch(f"/api/staff/{staff.id}/", {"is_active": True}, format="json")
+        self.assertEqual(on.status_code, 200)
+        teacher.refresh_from_db()
+        self.assertTrue(teacher.is_active)
+
+    def test_admin_delete_removes_login_and_keeps_scores(self):
+        teacher, staff = self._teacher("delete_teacher")
+        score_id = AssessmentScore.objects.get(entered_by=teacher).id
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.delete(f"/api/staff/{staff.id}/")
+        self.assertEqual(res.status_code, 204)
+        self.assertFalse(User.objects.filter(pk=teacher.pk).exists())
+        self.assertFalse(StaffProfile.objects.filter(pk=staff.pk).exists())
+        score = AssessmentScore.objects.get(pk=score_id)
+        self.assertIsNone(score.entered_by_id)
+        self.assertEqual(score.ca1, Decimal("10"))
+
+    def test_admin_cannot_delete_own_account(self):
+        self.client.force_authenticate(user=self.admin)
+        staff = StaffProfile.objects.create(user=self.admin, full_name="Admin")
+        res = self.client.delete(f"/api/staff/{staff.id}/")
+        self.assertEqual(res.status_code, 400)
+        self.assertTrue(User.objects.filter(pk=self.admin.pk).exists())
 
 
 class AuthSmokeTests(SchoolFixtureMixin, TestCase):

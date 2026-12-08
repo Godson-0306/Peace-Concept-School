@@ -16,6 +16,7 @@ from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
+    Flowable,
     Image as RLImage,
     Paragraph,
     SimpleDocTemplate,
@@ -24,9 +25,11 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from accounts.models import AccountType, StaffProfile
 from assessments.models import StudentFormRecord
 from assessments.services import (
     auto_remark_for_average,
+    class_arm_for_student_term,
     compute_progressive_report,
 )
 from identity.models import StudentIdCard
@@ -128,6 +131,130 @@ def generate_barcode_for_student(student) -> StudentIdCard:
     return card
 
 
+class _SchoolStamp(Flowable):
+    """Circular school stamp used on the report sheet."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    def wrap(self, availWidth, availHeight):
+        return self.size, self.size
+
+    def draw(self):
+        c = self.canv
+        purple = colors.HexColor("#6B3FA0")
+        c.saveState()
+        c.setStrokeColor(purple)
+        c.setFillColor(purple)
+        c.setLineWidth(1.1)
+        radius = self.size / 2 - 1.5
+        c.circle(self.size / 2, self.size / 2, radius, stroke=1, fill=0)
+        c.setLineWidth(0.6)
+        c.circle(self.size / 2, self.size / 2, radius - 2.4, stroke=1, fill=0)
+        c.setFont("Times-Bold", 5)
+        c.drawCentredString(self.size / 2, self.size / 2 + 6, "PEACE CONCEPT")
+        c.setFont("Times-Bold", 4.2)
+        c.drawCentredString(self.size / 2, self.size / 2 + 0.5, "INTERNATIONAL")
+        c.setFont("Times-Roman", 3.6)
+        c.drawCentredString(self.size / 2, self.size / 2 - 5, "MISSION SCHOOLS")
+        c.restoreState()
+
+
+def _principal_signature_flow(width, height):
+    staff = (
+        StaffProfile.objects.select_related("user")
+        .filter(user__account_type=AccountType.PRINCIPAL, user__is_active=True)
+        .exclude(signature="")
+        .exclude(signature__isnull=True)
+        .order_by("id")
+        .first()
+    )
+    if staff is None:
+        return None
+    try:
+        with staff.signature.open("rb") as handle:
+            payload = handle.read()
+        return RLImage(io.BytesIO(payload), width=width, height=height, kind="proportional")
+    except Exception:
+        return None
+
+
+def _faint_logo(path: Path):
+    """Pale centre crest. Falls back to the original file if Pillow is absent."""
+    try:
+        from PIL import Image as PILImage
+    except Exception:
+        return str(path)
+    try:
+        image = PILImage.open(path).convert("RGBA")
+        red, green, blue, alpha = image.split()
+        alpha = alpha.point(lambda pixel: int(pixel * 0.14))
+        faded = PILImage.merge("RGBA", (red, green, blue, alpha))
+        payload = io.BytesIO()
+        faded.save(payload, format="PNG")
+        payload.seek(0)
+        return ImageReader(payload)
+    except Exception:
+        return str(path)
+
+
+def _corner_ribbon(canv: canvas.Canvas, origin_x, origin_y, color, flip_x=1, flip_y=1):
+    canv.setFillColor(color)
+    path = canv.beginPath()
+    path.moveTo(origin_x, origin_y)
+    path.curveTo(
+        origin_x + 28 * mm * flip_x,
+        origin_y + 4 * mm * flip_y,
+        origin_x + 8 * mm * flip_x,
+        origin_y + 34 * mm * flip_y,
+        origin_x + 2 * mm * flip_x,
+        origin_y + 52 * mm * flip_y,
+    )
+    path.curveTo(
+        origin_x - 6 * mm * flip_x,
+        origin_y + 28 * mm * flip_y,
+        origin_x + 10 * mm * flip_x,
+        origin_y + 8 * mm * flip_y,
+        origin_x,
+        origin_y,
+    )
+    path.close()
+    canv.drawPath(path, stroke=0, fill=1)
+
+
+def _paint_report_page(canv: canvas.Canvas, _doc):
+    canv.saveState()
+    width, height = A4
+    blue = colors.Color(0.62, 0.82, 0.96, alpha=0.55)
+    pink = colors.Color(0.96, 0.62, 0.78, alpha=0.5)
+    _corner_ribbon(canv, 0, height, blue, flip_x=1, flip_y=-1)
+    _corner_ribbon(canv, 6 * mm, height, pink, flip_x=1, flip_y=-1)
+    _corner_ribbon(canv, width, height, pink, flip_x=-1, flip_y=-1)
+    _corner_ribbon(canv, width - 8 * mm, height, blue, flip_x=-1, flip_y=-1)
+    _corner_ribbon(canv, 0, 0, pink, flip_x=1, flip_y=1)
+    _corner_ribbon(canv, 10 * mm, 0, blue, flip_x=1, flip_y=1)
+    _corner_ribbon(canv, width, 0, blue, flip_x=-1, flip_y=1)
+    _corner_ribbon(canv, width - 6 * mm, 0, pink, flip_x=-1, flip_y=1)
+
+    logo_file = _logo_path()
+    if logo_file:
+        try:
+            canv.drawImage(
+                _faint_logo(logo_file),
+                width / 2 - 32 * mm,
+                height / 2 - 32 * mm,
+                64 * mm,
+                64 * mm,
+                preserveAspectRatio=True,
+                mask="auto",
+                anchor="c",
+            )
+        except Exception:
+            pass
+    canv.restoreState()
+
+
 def build_report_card_pdf(student, term) -> bytes:
     """Branded progressive report card (PCIMS layout, polished)."""
     report = compute_progressive_report(student, term, published_only=False)
@@ -138,20 +265,25 @@ def build_report_card_pdf(student, term) -> bytes:
     )
 
     session_name = getattr(getattr(term, "session", None), "name", "") or str(term)
-    term_name = (term.name or f"Term {term.number}").upper()
-    class_label = ""
-    if student.class_arm:
+    term_name = {1: "First", 2: "Second", 3: "Third"}.get(term.number, term.name or "")
+    report_arm = class_arm_for_student_term(student, term)
+    if report_arm and report_arm.class_level_id:
+        class_label = f"{report_arm.class_level.name} {report_arm.name}".strip()
+    elif student.class_arm:
         class_label = student.class_arm.label or str(student.class_arm)
+    else:
+        class_label = ""
     next_term = ""
     if term.next_term_resumption:
-        next_term = term.next_term_resumption.isoformat()
+        next_term = term.next_term_resumption.strftime("%m/%d/%Y")
 
-    attendance = "—"
+    attendance = ""
     if form:
-        opened = form.days_present + form.days_absent
-        attendance = f"{form.days_present} of {opened}" if opened else f"{form.days_present}"
+        attendance = str(form.days_present)
 
-    teacher_auto, principal_auto = auto_remark_for_average(report["average"])
+    teacher_auto, principal_auto = auto_remark_for_average(
+        report.get("student_average", report["average"])
+    )
     teacher_comment = (
         form.teacher_remark.strip() if form and form.teacher_remark else ""
     ) or teacher_auto
@@ -160,19 +292,34 @@ def build_report_card_pdf(student, term) -> bytes:
     styles = {
         "school": ParagraphStyle(
             "school",
-            fontName="Helvetica-Bold",
-            fontSize=13,
-            leading=16,
-            textColor=BRAND_BLUE_DEEP,
+            fontName="Times-BoldItalic",
+            fontSize=16,
+            leading=18,
+            textColor=colors.black,
+            alignment=TA_CENTER,
+        ),
+        "school_sub": ParagraphStyle(
+            "school_sub",
+            fontName="Times-BoldItalic",
+            fontSize=15,
+            leading=17,
+            textColor=colors.black,
             alignment=TA_CENTER,
         ),
         "address": ParagraphStyle(
             "address",
-            fontName="Helvetica",
-            fontSize=7.5,
-            leading=9,
-            textColor=MUTED,
+            fontName="Times-Italic",
+            fontSize=8,
+            leading=10,
+            textColor=colors.black,
             alignment=TA_CENTER,
+        ),
+        "info": ParagraphStyle(
+            "info",
+            fontName="Times-Bold",
+            fontSize=8,
+            leading=10,
+            textColor=colors.black,
         ),
         "title": ParagraphStyle(
             "title",
@@ -200,10 +347,10 @@ def build_report_card_pdf(student, term) -> bytes:
         ),
         "th": ParagraphStyle(
             "th",
-            fontName="Helvetica-Bold",
-            fontSize=5.5,
-            leading=6.5,
-            textColor=colors.white,
+            fontName="Times-Bold",
+            fontSize=7,
+            leading=8,
+            textColor=colors.black,
             alignment=TA_CENTER,
         ),
         "td": ParagraphStyle(
@@ -265,7 +412,7 @@ def build_report_card_pdf(student, term) -> bytes:
     story = []
     page_width = A4[0] - 20 * mm
 
-    # --- Header: logo | identity | photo ---
+    # --- Header: logo | school name | photo ---
     logo_flow = Spacer(18 * mm, 18 * mm)
     logo_file = _logo_path()
     if logo_file:
@@ -278,12 +425,11 @@ def build_report_card_pdf(student, term) -> bytes:
 
     identity = Table(
         [
-            [Paragraph(SCHOOL_NAME.upper(), styles["school"])],
+            [Paragraph("Peace Concept International", styles["school"])],
+            [Paragraph("Mission Schools", styles["school_sub"])],
             [Paragraph(SCHOOL_ADDRESS, styles["address"])],
-            [Paragraph(f"Motto: {SCHOOL_MOTTO}", styles["address"])],
-            [Paragraph(report["band_title"], styles["title"])],
         ],
-        colWidths=[page_width - 44 * mm],
+        colWidths=[page_width - 46 * mm],
     )
     identity.setStyle(
         TableStyle(
@@ -298,66 +444,37 @@ def build_report_card_pdf(student, term) -> bytes:
         )
     )
 
-    photo_cell = [
-        Paragraph(
-            "PASSPORT",
-            ParagraphStyle(
-                "ph",
-                fontName="Helvetica",
-                fontSize=6,
-                textColor=MUTED,
-                alignment=TA_CENTER,
-            ),
-        ),
-        Paragraph(
-            "PHOTO",
-            ParagraphStyle(
-                "ph2",
-                fontName="Helvetica",
-                fontSize=6,
-                textColor=MUTED,
-                alignment=TA_CENTER,
-            ),
-        ),
-    ]
-    photo_inner = Table([[x] for x in photo_cell], colWidths=[20 * mm])
-    photo_inner.setStyle(
-        TableStyle(
-            [
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 12),
-            ]
-        )
-    )
+    photo_inner = Spacer(18 * mm, 22 * mm)
     if getattr(student, "passport_photo", None):
         try:
             with student.passport_photo.open("rb") as fh:
                 photo_bytes = fh.read()
             photo_inner = RLImage(
                 io.BytesIO(photo_bytes),
-                width=20 * mm,
-                height=24 * mm,
+                width=18 * mm,
+                height=22 * mm,
                 kind="proportional",
             )
         except Exception:
             pass
 
-    photo_box = Table([[photo_inner]], colWidths=[22 * mm], rowHeights=[26 * mm])
+    photo_box = Table([[photo_inner]], colWidths=[20 * mm], rowHeights=[24 * mm])
     photo_box.setStyle(
         TableStyle(
             [
-                ("BOX", (0, 0), (-1, -1), 1, BRAND_PINK),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
             ]
         )
     )
 
     header = Table(
         [[logo_flow, identity, photo_box]],
-        colWidths=[20 * mm, page_width - 44 * mm, 24 * mm],
+        colWidths=[22 * mm, page_width - 44 * mm, 22 * mm],
     )
     header.setStyle(
         TableStyle(
@@ -371,437 +488,381 @@ def build_report_card_pdf(student, term) -> bytes:
         )
     )
     story.append(header)
-    story.append(Spacer(1, 2.5 * mm))
+    story.append(Spacer(1, 2 * mm))
 
-    # Two-tone accent
-    accent = Table(
-        [["", ""]],
-        colWidths=[page_width * 0.72, page_width * 0.28],
-        rowHeights=[2.2 * mm],
-    )
-    accent.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (0, 0), BRAND_BLUE),
-                ("BACKGROUND", (1, 0), (1, 0), BRAND_PINK),
-                ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                ("TOPPADDING", (0, 0), (-1, -1), 0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-            ]
-        )
-    )
-    story.append(accent)
-    story.append(Spacer(1, 3 * mm))
-
-    def meta_cell(label: str, value: str):
-        return [
-            Paragraph(label.upper(), styles["meta_label"]),
-            Paragraph(value or "—", styles["meta_value"]),
+    def info_line(parts: list[tuple[str, str]]) -> Paragraph:
+        bits = [
+            f"<b>{label}:</b> {value or ''}"
+            for label, value in parts
         ]
+        return Paragraph("&nbsp;&nbsp;&nbsp;".join(bits), styles["info"])
 
-    meta_rows = [
-        [
-            meta_cell("Name", (student.full_name or "").upper()),
-            meta_cell("Session", session_name),
-            meta_cell("Class", class_label.upper()),
-            meta_cell("Term", term_name),
-            meta_cell("Sex", (student.gender or "—").title()),
-        ],
-        [
-            meta_cell("Total score", _fmt_score(report["total"])),
-            meta_cell("Average", f"{float(report['average']):.2f}"),
-            meta_cell("Class position", report["class_position"]),
-            meta_cell("Next term begins", next_term or "—"),
-            meta_cell("Admission no.", student.student_id),
-        ],
-        [
-            meta_cell("Promoted", _promotion_label(student)),
-            meta_cell("Attendance", attendance),
-            meta_cell("Subjects", str(report["subject_count"])),
-            meta_cell("CA1 max", "20"),
-            meta_cell("Exam max", "60"),
-        ],
-    ]
-
-    def pack(cell):
-        t = Table([[cell[0]], [cell[1]]], colWidths=[page_width / 5 - 2])
-        t.setStyle(
-            TableStyle(
+    gender = (student.gender or "").strip().title()
+    student_average = _fmt_score(report.get("student_average", report["average"]))
+    if include_prior_preview := bool(report.get("include_prior_terms")):
+        info = [
+            info_line(
                 [
-                    ("BACKGROUND", (0, 0), (-1, 0), BRAND_BLUE_SOFT),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("NAME", student.full_name or ""),
+                    ("Admission No.", student.student_id or ""),
+                    ("Gender", gender),
                 ]
-            )
-        )
-        return t
-
-    meta_table_data = [[pack(c) for c in row] for row in meta_rows]
-    meta = Table(meta_table_data, colWidths=[page_width / 5] * 5)
-    meta.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.8, LINE),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, LINE),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 1),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 1),
-                ("TOPPADDING", (0, 0), (-1, -1), 1),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
-            ]
-        )
-    )
-    story.append(meta)
-    story.append(Spacer(1, 3.5 * mm))
+            ),
+            info_line(
+                [
+                    ("Class", class_label),
+                    ("Session", session_name),
+                    ("Term", term_name),
+                    ("Next Term Begins", next_term),
+                    ("Attendance", attendance),
+                    ("Position", report.get("class_position") or ""),
+                ]
+            ),
+        ]
+    else:
+        info = [
+            info_line(
+                [
+                    ("NAME", student.full_name or ""),
+                    ("Admission No.", student.student_id or ""),
+                    ("Gender", gender),
+                    ("Class", class_label),
+                ]
+            ),
+            info_line(
+                [
+                    ("Average", student_average),
+                    ("Position", report.get("class_position") or ""),
+                    ("Session", session_name),
+                    ("Term", term_name),
+                    ("Next Term Begins", next_term),
+                    ("Attendance", attendance),
+                ]
+            ),
+        ]
+    for line in info:
+        story.append(line)
+    story.append(Spacer(1, 2 * mm))
+    include_prior = include_prior_preview
 
     # --- Academic table ---
     include_prior = bool(report.get("include_prior_terms"))
-    term_n = term.number
-    term_tag = {1: "1st", 2: "2nd", 3: "3rd"}.get(term_n, f"{term_n}th")
+
+    def score_cell(value, style="td"):
+        return Paragraph("" if value is None else str(value), styles[style])
+
+    def average_text(value) -> str:
+        if value is None:
+            return ""
+        number = float(value)
+        if number == int(number):
+            return str(int(number))
+        return f"{number:.2f}"
 
     if include_prior:
         headers = [
             Paragraph("SUBJECTS", styles["th"]),
-            Paragraph("1st Term", styles["th"]),
-            Paragraph("2nd Term", styles["th"]),
-            Paragraph(f"{term_tag} CA1<br/>(20)", styles["th"]),
-            Paragraph(f"{term_tag} CA2<br/>(20)", styles["th"]),
-            Paragraph(f"{term_tag} Exam<br/>(60)", styles["th"]),
-            Paragraph(f"{term_tag} Total<br/>(100)", styles["th"]),
-            Paragraph("Session<br/>Total", styles["th"]),
+            Paragraph("1st Term<br/>Total", styles["th"]),
+            Paragraph("2nd Term<br/>Total", styles["th"]),
+            Paragraph("CA 1", styles["th"]),
+            Paragraph("CA 2", styles["th"]),
+            Paragraph("EXAM", styles["th"]),
+            Paragraph("3rd Term<br/>Total", styles["th"]),
             Paragraph("Average", styles["th"]),
-            Paragraph("Grade", styles["th"]),
+            Paragraph("GRADE", styles["th"]),
             Paragraph("Remark", styles["th"]),
-            Paragraph("Pos.", styles["th"]),
         ]
-        col_w = [
-            page_width * 0.22,
-            page_width * 0.065,
-            page_width * 0.065,
-            page_width * 0.065,
-            page_width * 0.065,
-            page_width * 0.065,
-            page_width * 0.075,
-            page_width * 0.075,
-            page_width * 0.065,
-            page_width * 0.10,
-            page_width * 0.06,
-            page_width * 0.06,
-        ]
-        total_col = 6
-        grade_cols = (9, 10)
-        empty_pad = 11
+        col_w = [page_width * part for part in (
+            0.16, 0.09, 0.09, 0.07, 0.07, 0.08, 0.10, 0.09, 0.08, 0.17,
+        )]
+        total_index = 6
+        blank_tail = 9
     else:
         headers = [
             Paragraph("SUBJECTS", styles["th"]),
-            Paragraph("CA1<br/>(20)", styles["th"]),
-            Paragraph("CA2<br/>(20)", styles["th"]),
-            Paragraph("Exam<br/>(60)", styles["th"]),
-            Paragraph("Total<br/>(100)", styles["th"]),
-            Paragraph("Grade", styles["th"]),
+            Paragraph("CA 1", styles["th"]),
+            Paragraph("CA 2", styles["th"]),
+            Paragraph("EXAM", styles["th"]),
+            Paragraph("Total", styles["th"]),
+            Paragraph("Average", styles["th"]),
+            Paragraph("GRADE", styles["th"]),
             Paragraph("Remark", styles["th"]),
-            Paragraph("Pos.", styles["th"]),
         ]
-        col_w = [
-            page_width * 0.28,
-            page_width * 0.10,
-            page_width * 0.10,
-            page_width * 0.10,
-            page_width * 0.12,
-            page_width * 0.14,
-            page_width * 0.08,
-            page_width * 0.08,
-        ]
-        total_col = 4
-        grade_cols = (5, 6)
-        empty_pad = 7
+        col_w = [page_width * part for part in (
+            0.20, 0.09, 0.09, 0.09, 0.10, 0.11, 0.10, 0.22,
+        )]
+        total_index = 4
+        blank_tail = 7
 
     data = [headers]
     for row in report["subjects"]:
         grade_word = row["grade_word"] if row["grade_word"] != "—" else ""
         grade_letter = row["grade_letter"] if row["grade_letter"] != "—" else ""
+        if grade_word:
+            grade_word = grade_word.title()
+        shared = [
+            score_cell(row["subject_name"], "td_left"),
+        ]
         if include_prior:
-            avg_txt = (
-                f"{float(row['average_total']):.1f}"
-                if row["average_total"] is not None
-                else ""
-            )
-            data.append(
+            shared.extend(
                 [
-                    Paragraph(str(row["subject_name"])[:34], styles["td_left"]),
-                    Paragraph(_fmt_score(row["term1_total"]), styles["td"]),
-                    Paragraph(_fmt_score(row["term2_total"]), styles["td"]),
-                    Paragraph(_fmt_score(row["ca1"]), styles["td"]),
-                    Paragraph(_fmt_score(row["ca2"]), styles["td"]),
-                    Paragraph(_fmt_score(row["exam"]), styles["td"]),
-                    Paragraph(_fmt_score(row["term_total"]), styles["td"]),
-                    Paragraph(_fmt_score(row["cumulative"]), styles["td"]),
-                    Paragraph(avg_txt, styles["td"]),
-                    Paragraph(grade_word, styles["td"]),
-                    Paragraph(grade_letter, styles["td"]),
-                    Paragraph(row["position"], styles["td"]),
+                    score_cell(_fmt_score(row["term1_total"])),
+                    score_cell(_fmt_score(row["term2_total"])),
                 ]
             )
-        else:
-            data.append(
-                [
-                    Paragraph(str(row["subject_name"])[:40], styles["td_left"]),
-                    Paragraph(_fmt_score(row["ca1"]), styles["td"]),
-                    Paragraph(_fmt_score(row["ca2"]), styles["td"]),
-                    Paragraph(_fmt_score(row["exam"]), styles["td"]),
-                    Paragraph(_fmt_score(row["term_total"]), styles["td"]),
-                    Paragraph(grade_word, styles["td"]),
-                    Paragraph(grade_letter, styles["td"]),
-                    Paragraph(row["position"], styles["td"]),
-                ]
-            )
+        shared.extend(
+            [
+                score_cell(_fmt_score(row["ca1"])),
+                score_cell(_fmt_score(row["ca2"])),
+                score_cell(_fmt_score(row["exam"])),
+                score_cell(_fmt_score(row["term_total"])),
+                score_cell(average_text(row["average_total"])),
+                score_cell(grade_letter),
+                score_cell(grade_word, "td_left"),
+            ]
+        )
+        data.append(shared)
 
     if len(data) == 1:
         data.append(
-            [Paragraph("No subject scores recorded for this term yet.", styles["td_left"])]
-            + [Paragraph("", styles["td"])] * empty_pad
+            [Paragraph("No subjects set up for this class yet.", styles["td_left"])]
+            + [Paragraph("", styles["td"])] * blank_tail
         )
 
+    class_average = average_text(report.get("class_average"))
+    footer = [Paragraph("<b>TOTAL:</b>", styles["td_left"])]
+    footer.extend([Paragraph("", styles["td"])] * (total_index - 1))
+    footer.append(Paragraph(f"<b>{_fmt_score(report['total'])}</b>", styles["td"]))
+    footer.append(Paragraph("<b>Class Average:</b>", styles["td"]))
+    footer.append(Paragraph(f"<b>{class_average}</b>", styles["td"]))
+    while len(footer) < len(headers):
+        footer.append(Paragraph("", styles["td"]))
+    data.append(footer)
+
     scores_table = Table(data, colWidths=col_w, repeatRows=1)
-    score_style_cmds = [
-        ("BACKGROUND", (0, 0), (-1, 0), BRAND_BLUE_DEEP),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("ALIGN", (1, 1), (-1, -1), "CENTER"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("GRID", (0, 0), (-1, -1), 0.4, LINE),
-        ("BOX", (0, 0), (-1, -1), 1, BRAND_BLUE),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ("LEFTPADDING", (0, 0), (-1, -1), 2),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 2),
-        ("BACKGROUND", (total_col, 1), (total_col, -1), BRAND_PINK_SOFT),
-        ("BACKGROUND", (grade_cols[0], 1), (grade_cols[1], -1), BRAND_BLUE_SOFT),
-    ]
-    for i in range(1, len(data)):
-        if i % 2 == 0:
-            if include_prior:
-                score_style_cmds.append(("BACKGROUND", (0, i), (5, i), ROW_ALT))
-                score_style_cmds.append(("BACKGROUND", (7, i), (8, i), ROW_ALT))
-                score_style_cmds.append(("BACKGROUND", (11, i), (11, i), ROW_ALT))
-            else:
-                score_style_cmds.append(("BACKGROUND", (0, i), (3, i), ROW_ALT))
-                score_style_cmds.append(("BACKGROUND", (7, i), (7, i), ROW_ALT))
-    scores_table.setStyle(TableStyle(score_style_cmds))
+    scores_table.setStyle(
+        TableStyle(
+            [
+                ("ALIGN", (1, 0), (-2, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.black),
+                ("BOX", (0, 0), (-1, -1), 1, colors.black),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.white),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.white),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ]
+        )
+    )
     story.append(scores_table)
-    story.append(Spacer(1, 3.5 * mm))
+    story.append(Spacer(1, 2.5 * mm))
 
     # --- Traits + keys ---
-    trait_fields = [
+    left_traits = [
         ("Reading", "reading"),
-        ("Verbal fluency", "verbal_fluency"),
+        ("Verbal Fluency", "verbal_fluency"),
         ("Games", "games"),
-        ("Handling tools", "tool_handling"),
+        ("Handling Tools", "tool_handling"),
         ("Handwriting", "handwriting"),
         ("Leadership", "leadership"),
         ("Punctuality", "punctuality"),
-        ("Self control", "self_control"),
-        ("Politeness", "politeness"),
+    ]
+    right_traits = [
         ("Neatness", "neatness"),
         ("Obedience", "obedience"),
         ("Honesty", "honesty"),
         ("Creativity", "creativity"),
         ("Attentiveness", "attentiveness"),
+        ("Self Control", "self_control"),
+        ("Politeness", "politeness"),
     ]
-    mid = (len(trait_fields) + 1) // 2
-    left_traits = trait_fields[:mid]
-    right_traits = trait_fields[mid:]
+
+    tick_style = ParagraphStyle(
+        "tick",
+        fontName="ZapfDingbats",
+        fontSize=8,
+        leading=9,
+        alignment=TA_CENTER,
+    )
 
     def traits_table(pairs):
-        rows = [
-            [
-                Paragraph("<b>TRAIT</b>", styles["small"]),
-                Paragraph("<b>1–5</b>", styles["small"]),
-            ]
-        ]
+        header = [Paragraph("<b>Traits</b>", styles["small"])]
+        header.extend(Paragraph(f"<b>{n}</b>", styles["small"]) for n in (5, 4, 3, 2, 1))
+        rows = [header]
         for label, attr in pairs:
-            value = ""
+            rating = None
             if form:
-                raw = getattr(form, attr, None)
-                value = "" if raw is None else str(raw)
-            rows.append(
-                [
-                    Paragraph(label, styles["small"]),
-                    Paragraph(value, styles["small"]),
-                ]
-            )
-        t = Table(rows, colWidths=[page_width * 0.22, page_width * 0.06])
+                rating = getattr(form, attr, None)
+            marks = []
+            for score in (5, 4, 3, 2, 1):
+                marks.append(
+                    Paragraph("4", tick_style)
+                    if rating == score
+                    else Paragraph("", styles["small"])
+                )
+            rows.append([Paragraph(label, styles["small"]), *marks])
+        name_w = page_width * 0.16
+        mark_w = page_width * 0.028
+        t = Table(rows, colWidths=[name_w, mark_w, mark_w, mark_w, mark_w, mark_w])
         t.setStyle(
             TableStyle(
                 [
-                    ("BACKGROUND", (0, 0), (-1, 0), BRAND_BLUE),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("GRID", (0, 0), (-1, -1), 0.35, LINE),
-                    ("BOX", (0, 0), (-1, -1), 0.8, BRAND_BLUE),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.black),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("ALIGN", (1, 0), (1, -1), "CENTER"),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 3),
-                    ("BACKGROUND", (0, 1), (-1, -1), colors.white),
+                    ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 1),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.white),
                 ]
             )
         )
         return t
 
-    rating_key = Table(
+    grade_key = Table(
         [
-            [Paragraph("<b>KEYS TO RATING</b>", styles["section"])],
             [
-                Paragraph(
-                    "5 — Maintains an excellent degree of observable traits",
-                    styles["small"],
-                )
+                Paragraph("<b>Keys to Gradings:</b>", styles["small"]),
+                "",
+                "",
+                "",
             ],
             [
-                Paragraph(
-                    "4 — Maintains a high level of observable traits",
-                    styles["small"],
-                )
-            ],
-            [Paragraph("3 — Acceptable level of observable traits", styles["small"])],
-            [
-                Paragraph(
-                    "2 — Shows minimal regard for observable traits",
-                    styles["small"],
-                )
+                Paragraph("70-100", styles["small"]),
+                Paragraph("<b>A</b>", styles["small"]),
+                Paragraph("45-49", styles["small"]),
+                Paragraph("<b>D</b>", styles["small"]),
             ],
             [
-                Paragraph(
-                    "1 — Has no regard for the observable traits",
-                    styles["small"],
-                )
-            ],
-            [Spacer(1, 2 * mm)],
-            [Paragraph("<b>KEY TO GRADINGS</b>", styles["section"])],
-            [
-                Paragraph(
-                    "70–100 = A &nbsp;&nbsp; 60–69 = B &nbsp;&nbsp; 50–59 = C",
-                    styles["small"],
-                )
+                Paragraph("60-69", styles["small"]),
+                Paragraph("<b>B</b>", styles["small"]),
+                Paragraph("40-44", styles["small"]),
+                Paragraph("<b>E</b>", styles["small"]),
             ],
             [
-                Paragraph(
-                    "45–49 = D &nbsp;&nbsp; 40–44 = E &nbsp;&nbsp; 1–39 = F",
-                    styles["small"],
-                )
+                Paragraph("50-59", styles["small"]),
+                Paragraph("<b>C</b>", styles["small"]),
+                Paragraph("1-39", styles["small"]),
+                Paragraph("<b>F</b>", styles["small"]),
             ],
         ],
-        colWidths=[page_width * 0.38],
+        colWidths=[
+            page_width * 0.07,
+            page_width * 0.025,
+            page_width * 0.06,
+            page_width * 0.025,
+        ],
+    )
+    grade_key.setStyle(
+        TableStyle(
+            [
+                ("SPAN", (0, 0), (-1, 0)),
+                ("GRID", (0, 1), (-1, -1), 0.4, colors.black),
+                ("BOX", (0, 1), (-1, -1), 0.6, colors.black),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
+                ("ALIGN", (1, 1), (1, -1), "CENTER"),
+                ("ALIGN", (3, 1), (3, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ]
+        )
+    )
+    rating_lines = [
+        "<b>Keys to Ratings:</b>",
+        "5. Maintains an Excellent Degree of Observable traits.",
+        "4. Maintains high level of the Observable traits.",
+        "3. Acceptable level of the Observable traits.",
+        "2. Shows minimal regard for the observable trait.",
+        "1. Has no regard for the observable trait.",
+    ]
+    rating_key = Table(
+        [[Paragraph(line, styles["small"])] for line in rating_lines]
+        + [[Spacer(1, 1.5 * mm)], [grade_key]],
+        colWidths=[page_width * 0.30],
     )
     rating_key.setStyle(
         TableStyle(
             [
-                ("BOX", (0, 0), (-1, -1), 0.8, BRAND_PINK),
-                ("BACKGROUND", (0, 0), (-1, -1), BRAND_PINK_SOFT),
-                ("TOPPADDING", (0, 0), (-1, -1), 2),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
-                ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("TOPPADDING", (0, 0), (-1, -1), 0.4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0.4),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("BOX", (0, 0), (-1, -1), 0.6, colors.black),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
             ]
         )
     )
 
     traits_row = Table(
         [[traits_table(left_traits), traits_table(right_traits), rating_key]],
-        colWidths=[page_width * 0.30, page_width * 0.30, page_width * 0.40],
+        colWidths=[page_width * 0.34, page_width * 0.34, page_width * 0.32],
     )
     traits_row.setStyle(
         TableStyle(
             [
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 2),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+                ("LEFTPADDING", (0, 0), (-1, -1), 1),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+                ("BOX", (0, 0), (-1, -1), 0.8, colors.black),
+                ("LINEAFTER", (0, 0), (0, 0), 0.4, colors.black),
+                ("LINEAFTER", (1, 0), (1, 0), 0.4, colors.black),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
             ]
         )
     )
-    story.append(Paragraph("AFFECTIVE &amp; PSYCHOMOTOR TRAITS", styles["section"]))
-    story.append(Spacer(1, 1.5 * mm))
     story.append(traits_row)
-    story.append(Spacer(1, 3.5 * mm))
+    story.append(Spacer(1, 3 * mm))
 
-    # --- Comments ---
-    comments = Table(
-        [
-            [
-                Paragraph("<b>CLASS TEACHER'S COMMENT</b>", styles["meta_label"]),
-                Paragraph("<b>PRINCIPAL'S COMMENT</b>", styles["meta_label"]),
-            ],
-            [
-                Paragraph(teacher_comment or "—", styles["comment"]),
-                Paragraph(principal_comment or "—", styles["comment"]),
-            ],
-        ],
-        colWidths=[page_width / 2, page_width / 2],
-        rowHeights=[8, 28],
-    )
-    comments.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 0.8, LINE),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, LINE),
-                ("BACKGROUND", (0, 0), (-1, 0), BRAND_BLUE_SOFT),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ]
+    story.append(
+        Paragraph(
+            f"<b>CLASS TEACHER'S COMMENT:</b> {teacher_comment or ''}",
+            styles["comment"],
         )
     )
-    story.append(comments)
+    story.append(Spacer(1, 1.2 * mm))
+    story.append(
+        Paragraph(
+            f"<b>PRINCIPAL'S COMMENT:</b> {principal_comment or ''}",
+            styles["comment"],
+        )
+    )
     story.append(Spacer(1, 4 * mm))
 
-    # --- Signature / stamp ---
+    signature = _principal_signature_flow(42 * mm, 14 * mm) or Paragraph(
+        "______________________________",
+        styles["small"],
+    )
+    stamp = _SchoolStamp(22 * mm)
     sig = Table(
         [
+            [signature, stamp],
             [
-                Paragraph("______________________________", styles["small"]),
-                Paragraph("______________________________", styles["small"]),
-            ],
-            [
-                Paragraph("HEAD TEACHER'S SIGNATURE", styles["meta_label"]),
-                Paragraph("SCHOOL STAMP", styles["meta_label"]),
+                Paragraph("<b>PRINCIPAL'S SIGNATURE</b>", styles["meta_label"]),
+                Paragraph("<b>SCHOOL'S STAMP</b>", styles["meta_label"]),
             ],
         ],
-        colWidths=[page_width / 2, page_width / 2],
+        colWidths=[page_width * 0.55, page_width * 0.45],
     )
     sig.setStyle(
         TableStyle(
             [
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("TOPPADDING", (0, 0), (-1, -1), 2),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ("VALIGN", (0, 0), (-1, 0), "BOTTOM"),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
             ]
         )
     )
     story.append(sig)
-    story.append(Spacer(1, 3 * mm))
-    story.append(
-        Paragraph(
-            f"{SCHOOL_NAME} — Excellence with Character",
-            styles["footer"],
-        )
-    )
 
-    def _page_chrome(canv: canvas.Canvas, _doc):
-        canv.saveState()
-        canv.setStrokeColor(BRAND_BLUE)
-        canv.setLineWidth(0.6)
-        canv.rect(6 * mm, 6 * mm, A4[0] - 12 * mm, A4[1] - 12 * mm)
-        canv.setStrokeColor(BRAND_PINK)
-        canv.setLineWidth(1.2)
-        canv.line(6 * mm, A4[1] - 6 * mm, A4[0] - 6 * mm, A4[1] - 6 * mm)
-        canv.restoreState()
-
-    doc.build(story, onFirstPage=_page_chrome, onLaterPages=_page_chrome)
+    doc.build(story, onFirstPage=_paint_report_page, onLaterPages=_paint_report_page)
     return buffer.getvalue()
 
 

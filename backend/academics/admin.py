@@ -6,6 +6,8 @@ from .models import (
     ClassLevel,
     Department,
     StudentIdSequence,
+    StudentSubjectList,
+    StudentSubjectOffering,
     Subject,
     TeacherAssignment,
     Term,
@@ -18,4 +20,6 @@ admin.site.register(ClassArm)
 admin.site.register(Department)
 admin.site.register(Subject)
 admin.site.register(TeacherAssignment)
+admin.site.register(StudentSubjectList)
+admin.site.register(StudentSubjectOffering)
 admin.site.register(StudentIdSequence)

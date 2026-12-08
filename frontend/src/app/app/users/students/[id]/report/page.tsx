@@ -111,7 +111,7 @@ export default function StudentReportEntryPage() {
     let cancelled = false;
     (async () => {
       try {
-        const [subjectData, scoreData, formData] = await Promise.all([
+        const [subjectData, scoreData, formData, offeringData] = await Promise.all([
           apiJson<{ results?: Subject[] } | Subject[]>(
             `/api/subjects/?class_level=${student.class_level}`,
           ),
@@ -121,11 +121,31 @@ export default function StudentReportEntryPage() {
           apiJson<{ results?: FormRecord[] } | FormRecord[]>(
             `/api/student-form/?student=${student.id}&term=${termId}`,
           ),
+          student.class_arm && sessionId
+            ? apiJson<{
+                students?: {
+                  student: number;
+                  configured: boolean;
+                  subject_ids: number[];
+                }[];
+              }>(
+                `/api/subject-offerings/?class_arm=${student.class_arm}&session=${sessionId}`,
+              )
+            : Promise.resolve(null),
         ]);
         if (cancelled) return;
-        const subjectList = unwrapList(subjectData).filter(
+        const saved = offeringData?.students?.find((row) => row.student === student.id);
+        let subjectList = unwrapList(subjectData).filter(
           (s) => s.is_active !== false,
         );
+        if (saved?.configured) {
+          const allowed = new Set(saved.subject_ids);
+          subjectList = subjectList.filter(
+            (subject) =>
+              subject.subject_type === "additional_assessment" ||
+              allowed.has(subject.id),
+          );
+        }
         setSubjects(subjectList);
         const existing = unwrapList(scoreData);
         const bySubject = new Map(existing.map((s) => [s.subject, s]));
@@ -153,7 +173,7 @@ export default function StudentReportEntryPage() {
     return () => {
       cancelled = true;
     };
-  }, [student, termId]);
+  }, [student, termId, sessionId]);
 
   const totals = useMemo(() => {
     let sum = 0;

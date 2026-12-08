@@ -3,7 +3,13 @@ from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
-from accounts.permissions import IsAdminAccount, IsAdminOrPrincipal, can_manage_accounts
+from accounts.permissions import (
+    IsAdminAccount,
+    IsAdminOrPrincipal,
+    can_manage_accounts,
+    form_teacher_class_arm_ids,
+    teacher_visible_class_arm_ids,
+)
 from academics.defaults import CLASS_LEVEL_FEE_SECTION, CLASS_LADDER
 
 from .models import (
@@ -14,6 +20,11 @@ from .models import (
     Subject,
     TeacherAssignment,
     Term,
+)
+from .services.offerings import (
+    offering_payload,
+    replace_class_subjects,
+    replace_student_subjects,
 )
 from .serializers import (
     AcademicSessionSerializer,
@@ -208,3 +219,115 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
         if hasattr(user, "staff_profile"):
             return qs.filter(staff=user.staff_profile)
         return qs.none()
+
+
+def _can_view_offerings(user, class_arm_id) -> bool:
+    if can_manage_accounts(user) or getattr(user, "account_type", None) == "principal":
+        return True
+    return class_arm_id in teacher_visible_class_arm_ids(user)
+
+
+def _can_edit_offerings(user, class_arm_id) -> bool:
+    if can_manage_accounts(user) or getattr(user, "account_type", None) == "principal":
+        return True
+    return class_arm_id in form_teacher_class_arm_ids(user)
+
+
+class SubjectOfferingViewSet(viewsets.ViewSet):
+    """Saved subject lists for a session. Editing is the form teacher, admin, or principal.
+
+    Subject teachers who already teach the arm may read the list so a score
+    sheet only shows students who take that subject.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def _session_and_arm(self, request, class_arm_id, session_id):
+        if not class_arm_id or not session_id:
+            return None, None, Response(
+                {"detail": "class_arm and session are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        class_arm = ClassArm.objects.filter(id=class_arm_id).first()
+        session = AcademicSession.objects.filter(id=session_id).first()
+        if class_arm is None or session is None:
+            return None, None, Response(
+                {"detail": "Class arm or session was not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return class_arm, session, None
+
+    def list(self, request):
+        class_arm, session, error = self._session_and_arm(
+            request,
+            request.query_params.get("class_arm"),
+            request.query_params.get("session"),
+        )
+        if error:
+            return error
+        if not _can_view_offerings(request.user, class_arm.id):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        return Response(offering_payload(class_arm, session))
+
+    @action(detail=False, methods=["put"], url_path="student")
+    def replace_student(self, request):
+        from accounts.models import StudentProfile
+
+        student_id = request.data.get("student")
+        session_id = request.data.get("session")
+        student = (
+            StudentProfile.objects.select_related("class_arm")
+            .filter(id=student_id)
+            .first()
+        )
+        session = AcademicSession.objects.filter(id=session_id).first()
+        if student is None or session is None:
+            return Response(
+                {"detail": "Student and session are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if student.class_arm_id is None:
+            return Response(
+                {"detail": "This student is not in a class yet."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _can_edit_offerings(request.user, student.class_arm_id):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            subject_ids = replace_student_subjects(
+                student, session, request.data.get("subject_ids") or []
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {
+                "student": student.id,
+                "session": session.id,
+                "configured": True,
+                "subject_ids": subject_ids,
+            }
+        )
+
+    @action(detail=False, methods=["put"], url_path="class-arm")
+    def replace_class(self, request):
+        class_arm, session, error = self._session_and_arm(
+            request, request.data.get("class_arm"), request.data.get("session")
+        )
+        if error:
+            return error
+        if not _can_edit_offerings(request.user, class_arm.id):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            count, subject_ids = replace_class_subjects(
+                class_arm, session, request.data.get("subject_ids") or []
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {
+                "class_arm": class_arm.id,
+                "session": session.id,
+                "student_count": count,
+                "subject_ids": subject_ids,
+            }
+        )

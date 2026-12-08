@@ -79,6 +79,22 @@ def form_teacher_class_arm_ids(user):
     ]
 
 
+def teacher_visible_class_arm_ids(user):
+    """Class arms a teacher may list students for.
+
+    Form teachers see their form class. Subject teachers see every arm in an
+    active teaching assignment. Secondary staff are usually the second case:
+    they teach several arms and are form teacher of at most one.
+    """
+    arm_ids = set(form_teacher_class_arm_ids(user))
+    staff = get_staff_profile(user)
+    if staff is not None:
+        arm_ids.update(
+            staff.assignments.filter(is_active=True).values_list("class_arm_id", flat=True)
+        )
+    return [arm_id for arm_id in arm_ids if arm_id]
+
+
 def hod_department_ids(user):
     return [
         p.department_id

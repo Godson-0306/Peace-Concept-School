@@ -360,8 +360,10 @@ def my_results(request):
     score_arm = class_arm_for_student_term(student, term)
     arm_id = score_arm.id if score_arm else student.class_arm_id
     rankings = rank_class_arm(arm_id, term.id, published_only=True) if arm_id else []
-    position = next((r["position"] for r in rankings if r["student_id"] == student.id), None)
-    result["position"] = position
+    rank_row = next((r for r in rankings if r["student_id"] == student.id), None)
+    result["position"] = rank_row["position"] if rank_row else None
+    if rank_row:
+        result["average"] = rank_row["average"]
     result["locked"] = False
     result["student_name"] = student.full_name
     result["student_code"] = student.student_id

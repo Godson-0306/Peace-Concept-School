@@ -1,4 +1,5 @@
 from django.contrib.auth import login, logout
+from django.db.models import ProtectedError
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -142,6 +143,42 @@ class StaffViewSet(viewsets.ModelViewSet):
         kwargs["partial"] = True
         return self.update(request, *args, **kwargs)
 
+    def destroy(self, request, *args, **kwargs):
+        staff = self.get_object()
+        user = staff.user
+        if user.pk == request.user.pk:
+            return Response(
+                {"detail": "You cannot delete the account you are signed in with."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (user.username or "").lower() == "admin" or user.is_superuser:
+            return Response(
+                {"detail": "The primary admin account cannot be deleted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if user.account_type == AccountType.ADMIN:
+            others = (
+                User.objects.filter(account_type=AccountType.ADMIN, is_active=True)
+                .exclude(pk=user.pk)
+                .exists()
+            )
+            if not others:
+                return Response(
+                    {"detail": "Keep at least one active admin account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        try:
+            # Scores, fees, and attendance keep their rows; the login link is cleared.
+            user.delete()
+        except ProtectedError:
+            return Response(
+                {
+                    "detail": "This account is still linked to records that cannot be removed. Deactivate it instead.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=True, methods=["post"], url_path="reset-password")
     def reset_password(self, request, pk=None):
         staff = self.get_object()
@@ -207,7 +244,7 @@ class StudentViewSet(viewsets.ModelViewSet):
 
         if can_manage_accounts(user) or user.account_type in ("principal", "accountant"):
             return qs
-        from accounts.permissions import can_view_all_results, form_teacher_class_arm_ids
+        from accounts.permissions import can_view_all_results, teacher_visible_class_arm_ids
 
         if can_view_all_results(user):
             return qs
@@ -215,7 +252,7 @@ class StudentViewSet(viewsets.ModelViewSet):
             return qs.filter(id=user.student_profile.id)
         if user.account_type == "parent" and hasattr(user, "parent_profile"):
             return qs.filter(parents=user.parent_profile)
-        arms = form_teacher_class_arm_ids(user)
+        arms = teacher_visible_class_arm_ids(user)
         if arms:
             return qs.filter(class_arm_id__in=arms)
         return qs.none()

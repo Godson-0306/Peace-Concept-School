@@ -160,6 +160,54 @@ class TeacherAssignment(models.Model):
         return f"{self.staff.full_name} → {self.class_arm} / {self.subject.name}"
 
 
+class StudentSubjectList(models.Model):
+    """Marks that a subject list has been saved for this student and session.
+
+    StudentSubjectOffering rows are the chosen subjects. A saved list with no
+    offering rows means the student is taking none of the class catalogue.
+    Until this row exists, reports keep every active subject for the class.
+    """
+
+    student = models.ForeignKey(
+        "accounts.StudentProfile",
+        on_delete=models.CASCADE,
+        related_name="subject_lists",
+    )
+    session = models.ForeignKey(
+        AcademicSession, on_delete=models.CASCADE, related_name="subject_lists"
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ("student", "session")
+
+    def __str__(self):
+        return f"{self.student} subjects · {self.session}"
+
+
+class StudentSubjectOffering(models.Model):
+    """A subject this student is taking for the academic session."""
+
+    student = models.ForeignKey(
+        "accounts.StudentProfile",
+        on_delete=models.CASCADE,
+        related_name="subject_offerings",
+    )
+    subject = models.ForeignKey(
+        Subject, on_delete=models.CASCADE, related_name="student_offerings"
+    )
+    session = models.ForeignKey(
+        AcademicSession, on_delete=models.CASCADE, related_name="subject_offerings"
+    )
+
+    class Meta:
+        unique_together = ("student", "subject", "session")
+        ordering = ["subject__order", "subject__name"]
+
+    def __str__(self):
+        return f"{self.student} · {self.subject.name} · {self.session}"
+
+
 class StudentIdSequence(models.Model):
     admission_year = models.PositiveIntegerField(unique=True)
     last_number = models.PositiveIntegerField(default=0)

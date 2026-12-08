@@ -17,7 +17,13 @@ type ClassArm = { id: number; name: string; label: string; class_level: number }
 type Term = {
   id: number;
   name: string;
+  session?: number;
   next_term_resumption?: string | null;
+};
+type CatalogueSubject = { id: number; name: string };
+type OfferingResponse = {
+  catalogue: CatalogueSubject[];
+  students: { student: number; configured: boolean; subject_ids: number[] }[];
 };
 type Student = {
   id: number;
@@ -78,6 +84,11 @@ function FormClassSheetInner() {
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [sessionId, setSessionId] = useState<number | "">("");
+  const [catalogue, setCatalogue] = useState<CatalogueSubject[]>([]);
+  const [picks, setPicks] = useState<Record<number, number[]>>({});
+  const [classTicks, setClassTicks] = useState<number[]>([]);
+  const [subjectsPending, setSubjectsPending] = useState(false);
 
   useEffect(() => {
     if (!levelId || !termId || !armId) {
@@ -146,6 +157,26 @@ function FormClassSheetInner() {
             ? subjectData.count
             : (subjectData.results?.length ?? 0),
         );
+        let nextCatalogue: CatalogueSubject[] = [];
+        let nextPicks: Record<number, number[]> = {};
+        if (term.session) {
+          const offering = await apiJson<OfferingResponse>(
+            `/api/subject-offerings/?class_arm=${armId}&session=${term.session}`,
+          );
+          if (cancelled) return;
+          nextCatalogue = offering.catalogue ?? [];
+          const allIds = nextCatalogue.map((subject) => subject.id);
+          nextPicks = Object.fromEntries(
+            (offering.students ?? []).map((row) => [
+              row.student,
+              row.configured ? row.subject_ids : allIds,
+            ]),
+          );
+          setSessionId(term.session);
+          setClassTicks(allIds);
+        }
+        setCatalogue(nextCatalogue);
+        setPicks(nextPicks);
         setStudents(list);
         setRanks(rankByStudent);
         setRows(init);
@@ -189,6 +220,66 @@ function FormClassSheetInner() {
         },
       },
     }));
+  }
+
+  function toggleId(ids: number[], subjectId: number) {
+    return ids.includes(subjectId)
+      ? ids.filter((id) => id !== subjectId)
+      : [...ids, subjectId];
+  }
+
+  async function applySubjectsToClass() {
+    if (!sessionId) return;
+    setSubjectsPending(true);
+    setMessage("");
+    setError("");
+    try {
+      const saved = await apiJson<{ subject_ids: number[] }>(
+        "/api/subject-offerings/class-arm/",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            class_arm: armId,
+            session: sessionId,
+            subject_ids: classTicks,
+          }),
+        },
+      );
+      setPicks(
+        Object.fromEntries(students.map((student) => [student.id, saved.subject_ids])),
+      );
+      setMessage("Those subjects now apply to every student in this class.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update the class subjects");
+    } finally {
+      setSubjectsPending(false);
+    }
+  }
+
+  async function saveSubjectLists() {
+    if (!sessionId) return;
+    setSubjectsPending(true);
+    setMessage("");
+    setError("");
+    try {
+      await Promise.all(
+        students.map((student) =>
+          apiJson("/api/subject-offerings/student/", {
+            method: "PUT",
+            body: JSON.stringify({
+              student: student.id,
+              session: sessionId,
+              subject_ids: picks[student.id] ?? [],
+            }),
+          }),
+        ),
+      );
+      setMessage("Subject lists saved for this session. You can change them later.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save subject lists");
+    } finally {
+      setSubjectsPending(false);
+    }
   }
 
   async function onSave(event: FormEvent) {
@@ -293,6 +384,93 @@ function FormClassSheetInner() {
           }}
         />
       </label>
+
+      {students.length > 0 && catalogue.length > 0 ? (
+        <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-white/90 p-4">
+          <div>
+            <h2 className="text-sm font-semibold text-[var(--ink)]">
+              Subjects each student is taking
+            </h2>
+            <p className="mt-1 text-sm text-[var(--muted)]">
+              Tick the subjects from this class list. Saving a list is what the
+              report uses for the whole session. Until you save, every active
+              subject still appears, and a real zero stays visible.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {catalogue.map((subject) => (
+              <label
+                key={subject.id}
+                className="inline-flex items-center gap-2 rounded-lg border border-[var(--line)] px-3 py-2 text-sm"
+              >
+                <input
+                  type="checkbox"
+                  checked={classTicks.includes(subject.id)}
+                  onChange={() =>
+                    setClassTicks((prev) => toggleId(prev, subject.id))
+                  }
+                />
+                {subject.name}
+              </label>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="rounded-lg border border-[var(--line)] px-4 py-2 text-sm font-semibold"
+            disabled={subjectsPending}
+            onClick={() => void applySubjectsToClass()}
+          >
+            Apply to all students in this class
+          </button>
+          <div className="overflow-x-auto">
+            <table className="min-w-max text-left text-xs">
+              <thead className="text-[0.65rem] uppercase tracking-[0.06em] text-[var(--muted)]">
+                <tr>
+                  <th className="px-2 py-2">Student</th>
+                  {catalogue.map((subject) => (
+                    <th key={subject.id} className="px-2 py-2">
+                      {subject.name}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {students.map((student) => (
+                  <tr key={student.id} className="border-t border-[var(--line)]">
+                    <td className="px-2 py-2 font-semibold">{student.full_name}</td>
+                    {catalogue.map((subject) => (
+                      <td key={subject.id} className="px-2 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${student.full_name} ${subject.name}`}
+                          checked={(picks[student.id] ?? []).includes(subject.id)}
+                          onChange={() =>
+                            setPicks((prev) => ({
+                              ...prev,
+                              [student.id]: toggleId(
+                                prev[student.id] ?? [],
+                                subject.id,
+                              ),
+                            }))
+                          }
+                        />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={subjectsPending}
+            onClick={() => void saveSubjectLists()}
+          >
+            {subjectsPending ? "Saving…" : "Save subject lists"}
+          </button>
+        </section>
+      ) : null}
 
       {students.length === 0 ? (
         <p className="rounded-2xl border border-[var(--line)] bg-white/90 px-5 py-8 text-sm text-[var(--muted)]">

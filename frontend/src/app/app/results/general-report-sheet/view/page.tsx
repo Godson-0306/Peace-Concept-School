@@ -9,11 +9,12 @@ import { GENERAL_REPORT_ROLES } from "@/lib/portalNav";
 
 type SubjectCol = { id: number; name: string };
 type ScoreCell = {
-  ca1: number;
-  ca2: number;
-  exam: number;
-  total: number;
+  ca1?: number;
+  ca2?: number;
+  exam?: number;
+  total?: number;
   status?: string | null;
+  offered?: boolean;
 };
 type ReportRow = {
   student_id: number;
@@ -41,6 +42,13 @@ function formatNum(n: number): string {
 }
 
 function ScoreCellView({ cell }: { cell: ScoreCell | undefined }) {
+  if (cell?.offered === false) {
+    return (
+      <div className="flex min-w-[3.25rem] items-center justify-center py-2 text-xs text-[var(--muted)]">
+        —
+      </div>
+    );
+  }
   const total = cell?.total ?? 0;
   const ca1 = cell?.ca1 ?? 0;
   const ca2 = cell?.ca2 ?? 0;
@@ -143,8 +151,16 @@ function GeneralReportViewInner() {
       if (sortKey === "position") return (a.position - b.position) * dir;
       if (sortKey.startsWith("subject-")) {
         const sid = sortKey.slice("subject-".length);
-        const av = a.by_subject[sid]?.total ?? 0;
-        const bv = b.by_subject[sid]?.total ?? 0;
+        const subjectValue = (row: ReportRow) => {
+          const cell = row.by_subject[sid];
+          if (!cell || cell.offered === false) return null;
+          return cell.total ?? 0;
+        };
+        const av = subjectValue(a);
+        const bv = subjectValue(b);
+        if (av === null && bv === null) return 0;
+        if (av === null) return 1;
+        if (bv === null) return -1;
         return (av - bv) * dir;
       }
       return 0;
@@ -176,12 +192,16 @@ function GeneralReportViewInner() {
       ];
       for (const subject of report.subjects) {
         const cell = row.by_subject[String(subject.id)];
-        cells.push(
-          String(cell?.ca1 ?? 0),
-          String(cell?.ca2 ?? 0),
-          String(cell?.exam ?? 0),
-          String(cell?.total ?? 0),
-        );
+        if (cell?.offered === false) {
+          cells.push("", "", "", "");
+        } else {
+          cells.push(
+            String(cell?.ca1 ?? 0),
+            String(cell?.ca2 ?? 0),
+            String(cell?.exam ?? 0),
+            String(cell?.total ?? 0),
+          );
+        }
       }
       cells.push(
         String(row.total),

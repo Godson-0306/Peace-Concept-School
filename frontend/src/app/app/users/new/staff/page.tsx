@@ -28,8 +28,15 @@ type StaffRecord = {
   state_of_origin?: string;
   passport_photo?: string | null;
   signature?: string | null;
+  is_active?: boolean;
   positions?: PositionRow[];
-  user?: { username?: string; email?: string; account_type?: string };
+  user?: {
+    id?: number;
+    username?: string;
+    email?: string;
+    account_type?: string;
+    is_active?: boolean;
+  };
 };
 
 type ClassLevel = { id: number; name: string; order: number };
@@ -139,6 +146,8 @@ function UsersNewStaffInner() {
     [],
   );
   const [assignments, setAssignments] = useState<AssignmentDraft[]>([]);
+  const [accountActive, setAccountActive] = useState(true);
+  const [accountUserId, setAccountUserId] = useState<number | null>(null);
 
   const [levels, setLevels] = useState<ClassLevel[]>([]);
   const [arms, setArms] = useState<ClassArm[]>([]);
@@ -194,6 +203,8 @@ function UsersNewStaffInner() {
           setPassword("school");
           setExistingPhoto(staff.passport_photo || null);
           setExistingSignature(staff.signature || null);
+          setAccountActive(staff.is_active !== false && staff.user?.is_active !== false);
+          setAccountUserId(staff.user?.id ?? null);
 
           const formTeacher = (staff.positions || []).find(
             (p) => p.position === "form_teacher" && p.is_active,
@@ -467,6 +478,59 @@ function UsersNewStaffInner() {
     }
   }
 
+  const isOwnAccount =
+    isEdit && user?.id != null && accountUserId != null && Number(user.id) === accountUserId;
+  const isPrimaryAdmin = username.trim().toLowerCase() === "admin";
+
+  async function setAccountStatus(nextActive: boolean) {
+    if (!isEdit || !staffId) return;
+    const verb = nextActive ? "Activate" : "Deactivate";
+    const detail = nextActive
+      ? `${fullName || "This staff member"} will be able to sign in again.`
+      : `${fullName || "This staff member"} will not be able to sign in. Their classes, scores, and other records stay in place.`;
+    if (!window.confirm(`${verb} this account?\n\n${detail}`)) return;
+    setPending(true);
+    setMessage("");
+    setError("");
+    try {
+      const result = await apiJson<StaffRecord>(`/api/staff/${staffId}/`, {
+        method: "PATCH",
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+      setAccountActive(result.is_active !== false);
+      setMessage(
+        nextActive
+          ? `${result.full_name} can sign in again.`
+          : `${result.full_name} is deactivated and cannot sign in.`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update this account");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function deleteAccount() {
+    if (!isEdit || !staffId) return;
+    if (
+      !window.confirm(
+        `Delete ${fullName || "this staff account"}?\n\nThis removes the login and teaching assignments. Scores already entered stay on student results. This cannot be undone.`,
+      )
+    ) {
+      return;
+    }
+    setPending(true);
+    setMessage("");
+    setError("");
+    try {
+      await apiJson(`/api/staff/${staffId}/`, { method: "DELETE" });
+      router.push("/app/users/staff");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not delete this account");
+      setPending(false);
+    }
+  }
+
   function resetForm() {
     setCreated(null);
     setFullName("");
@@ -485,6 +549,8 @@ function UsersNewStaffInner() {
     setExistingFormTeacherPositions([]);
     setExistingAssignments([]);
     setAssignments([]);
+    setAccountActive(true);
+    setAccountUserId(null);
     setMessage("");
     setError("");
   }
@@ -567,7 +633,9 @@ function UsersNewStaffInner() {
           </h1>
           <p className="mt-3 max-w-2xl text-base text-[var(--muted)]">
             {isEdit
-              ? "Update staff details. Username cannot be changed."
+              ? accountActive
+                ? "Update staff details. Username cannot be changed."
+                : "This account is deactivated and cannot sign in. Username cannot be changed."
               : "Create a staff account. They sign in with username — email cannot be used for login."}
           </p>
         </div>
@@ -897,6 +965,43 @@ function UsersNewStaffInner() {
               : "Create staff account"}
         </button>
       </form>
+
+      {isEdit ? (
+        <section className="space-y-3 rounded-2xl border border-[var(--line)] bg-white/90 p-5 sm:p-6">
+          <h2 className="font-display text-xl font-semibold text-[var(--brand-blue-deep)]">
+            Account access
+          </h2>
+          <p className="text-sm text-[var(--muted)]">
+            {accountActive
+              ? "This account can sign in."
+              : "This account is deactivated and cannot sign in. Records stay in place."}
+            {isOwnAccount
+              ? " You are signed in with this account, so it cannot be deactivated or deleted here."
+              : ""}
+            {isPrimaryAdmin
+              ? " The primary admin account is kept so the school does not lose access."
+              : ""}
+          </p>
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              className="rounded-lg border border-[var(--line)] px-4 py-2 text-sm font-semibold"
+              disabled={pending || isOwnAccount || isPrimaryAdmin}
+              onClick={() => setAccountStatus(!accountActive)}
+            >
+              {accountActive ? "Deactivate account" : "Activate account"}
+            </button>
+            <button
+              type="button"
+              className="rounded-lg border border-red-200 px-4 py-2 text-sm font-semibold text-red-700 disabled:opacity-50"
+              disabled={pending || isOwnAccount || isPrimaryAdmin}
+              onClick={deleteAccount}
+            >
+              Delete account
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       <style jsx global>{`
         .field {

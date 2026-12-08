@@ -2,6 +2,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from academics.models import ClassArm, Subject
+from academics.services.offerings import offered_subject_map
 from accounts.models import StudentProfile
 from assessments.models import AssessmentScore
 
@@ -39,6 +40,13 @@ def class_publish_blockers(term, class_arm: ClassArm) -> list[str]:
 
     if subjects and students:
         subject_ids = [s.id for s in subjects]
+        offered = offered_subject_map([s.id for s in students], term.session_id)
+        expected_pairs = {
+            (student.id, subject.id)
+            for student in students
+            for subject in subjects
+            if offered[student.id] is None or subject.id in offered[student.id]
+        }
         existing = {
             (row["student_id"], row["subject_id"])
             for row in AssessmentScore.objects.filter(
@@ -48,8 +56,8 @@ def class_publish_blockers(term, class_arm: ClassArm) -> list[str]:
                 subject_id__in=subject_ids,
             ).values("student_id", "subject_id")
         }
-        expected = len(students) * len(subject_ids)
-        have = len(existing)
+        expected = len(expected_pairs)
+        have = len(existing & expected_pairs)
         if have < expected:
             blockers.append(
                 f"Not all results have been entered "
@@ -185,11 +193,23 @@ def auto_remark_for_average(average) -> tuple[str, str]:
 
 def subject_positions_for_arm(class_arm_id: int, term_id: int, published_only: bool = True) -> dict[int, dict[int, int]]:
     """Map subject_id -> {student_id: position} for the class arm/term."""
+    from academics.models import Term
+
     qs = AssessmentScore.objects.filter(class_arm_id=class_arm_id, term_id=term_id)
     if published_only:
         qs = qs.filter(status=AssessmentScore.Status.PUBLISHED)
+    rows_in = list(qs.only("student_id", "subject_id", "ca1", "ca2", "exam"))
+    term = Term.objects.filter(id=term_id).only("session_id").first()
+    offered = (
+        offered_subject_map({row.student_id for row in rows_in}, term.session_id)
+        if term is not None
+        else {}
+    )
     by_subject: dict[int, list[tuple[int, Decimal]]] = defaultdict(list)
-    for row in qs.only("student_id", "subject_id", "ca1", "ca2", "exam"):
+    for row in rows_in:
+        allowed = offered.get(row.student_id)
+        if allowed is not None and row.subject_id not in allowed:
+            continue
         by_subject[row.subject_id].append((row.student_id, score_total(row)))
 
     result: dict[int, dict[int, int]] = {}
@@ -220,14 +240,10 @@ def compute_progressive_report(student, term, published_only: bool = False):
     term_by_number = {t.number: t for t in session_terms}
     include_prior_terms = term.number == 3
 
-    score_qs = AssessmentScore.objects.filter(student_id=student.id).select_related(
-        "subject", "term"
-    )
-    if include_prior_terms:
-        score_qs = score_qs.filter(term__session_id=term.session_id)
-    else:
-        # First/Second term cards only need this term's scores.
-        score_qs = score_qs.filter(term_id=term.id)
+    # Whole session, so a later term can average in earlier term totals.
+    score_qs = AssessmentScore.objects.filter(
+        student_id=student.id, term__session_id=term.session_id
+    ).select_related("subject", "term")
     if published_only:
         score_qs = score_qs.filter(status=AssessmentScore.Status.PUBLISHED)
 
@@ -255,9 +271,14 @@ def compute_progressive_report(student, term, published_only: bool = False):
     # Prefer class subject order from the class the student was in this term.
     class_arm = class_arm_for_student_term(student, term)
     class_subjects = []
+    offering_saved = False
     if class_arm:
         class_subjects = class_subjects_for_arm(class_arm)
-    if class_subjects:
+        allowed = offered_subject_map([student.id], term.session_id).get(student.id)
+        if allowed is not None:
+            offering_saved = True
+            class_subjects = [subject for subject in class_subjects if subject.id in allowed]
+    if class_subjects or offering_saved:
         ordered_ids = [s.id for s in class_subjects]
         for subject in class_subjects:
             by_subject.setdefault(
@@ -298,26 +319,23 @@ def compute_progressive_report(student, term, published_only: bool = False):
         exam = current.get("exam")
         t_cur = current.get("total")
 
-        t1 = None
-        t2 = None
-        cumulative = None
-        average_total = None
-        if include_prior_terms:
-            t1 = terms.get(1, {}).get("total")
-            t2 = terms.get(2, {}).get("total")
-            # Cumulative across terms that have scores
-            cum_parts = []
-            for n in (1, 2, 3):
-                if n in terms:
-                    cum_parts.append(terms[n]["total"])
-            cumulative = sum(cum_parts, Decimal("0")) if cum_parts else None
-            terms_with_scores = len(cum_parts)
-            average_total = (
-                (cumulative / terms_with_scores) if terms_with_scores else None
-            )
+        t1 = terms.get(1, {}).get("total") if 1 in terms else None
+        t2 = terms.get(2, {}).get("total") if 2 in terms else None
+        cum_parts = []
+        for n in range(1, current_n + 1):
+            if n in terms and terms[n].get("total") is not None:
+                cum_parts.append(terms[n]["total"])
+        cumulative = sum(cum_parts, Decimal("0")) if cum_parts else None
+        average_total = (
+            (cumulative / len(cum_parts)) if cum_parts else None
+        )
 
-        # Grade/remark from current term total only
-        letter, word = grade_for_score(t_cur if t_cur is not None else 0)
+        # Grade and remark follow the Average column (mean of term totals so far).
+        letter, word = (
+            grade_for_score(average_total)
+            if average_total is not None
+            else ("—", "—")
+        )
 
         if t_cur is not None and entry.get("subject_type") == Subject.SubjectType.SUBJECT:
             current_total += t_cur
@@ -343,8 +361,17 @@ def compute_progressive_report(student, term, published_only: bool = False):
         )
 
     average = (current_total / scored_count) if scored_count else Decimal("0")
+    subject_averages = [
+        row["average_total"] for row in rows if row["average_total"] is not None
+    ]
+    student_average = (
+        sum(subject_averages, Decimal("0")) / len(subject_averages)
+        if subject_averages
+        else Decimal("0")
+    )
+    student_average = Decimal(student_average).quantize(Decimal("0.01"))
     class_rankings = (
-        rank_class_arm(class_arm_id, term.id, published_only=True)
+        rank_class_arm(class_arm_id, term.id, published_only=published_only)
         if class_arm_id
         else []
     )
@@ -352,6 +379,13 @@ def compute_progressive_report(student, term, published_only: bool = False):
         (r["position"] for r in class_rankings if r["student_id"] == student.id),
         None,
     )
+    if class_rankings:
+        class_average = (
+            sum((Decimal(str(row["average"])) for row in class_rankings), Decimal("0"))
+            / len(class_rankings)
+        ).quantize(Decimal("0.01"))
+    else:
+        class_average = student_average
 
     return {
         "student_id": student.id,
@@ -361,6 +395,8 @@ def compute_progressive_report(student, term, published_only: bool = False):
         "term_by_number": term_by_number,
         "total": current_total,
         "average": average,
+        "student_average": student_average,
+        "class_average": class_average,
         "subject_count": scored_count,
         "class_position": ordinal(position) if position else "—",
         "subjects": rows,
@@ -431,33 +467,92 @@ def students_for_class_term(
 
 
 def rank_class_arm(class_arm_id: int, term_id: int, published_only: bool = True):
-    qs = AssessmentScore.objects.filter(class_arm_id=class_arm_id, term_id=term_id).select_related(
-        "student", "subject"
+    """Rank a class on the same average the report card prints.
+
+    That average is the mean of each official subject's term totals from
+    First Term through the term being ranked. Ties share a place and the
+    next place is skipped (1, 2, 2, 4).
+    """
+    from academics.models import Term
+
+    term = Term.objects.select_related("session").filter(id=term_id).first()
+    if term is None:
+        return []
+
+    current = AssessmentScore.objects.filter(
+        class_arm_id=class_arm_id,
+        term_id=term_id,
+        subject__subject_type=Subject.SubjectType.SUBJECT,
     )
     if published_only:
-        qs = qs.filter(status=AssessmentScore.Status.PUBLISHED)
+        current = current.filter(status=AssessmentScore.Status.PUBLISHED)
+    student_ids = list(current.values_list("student_id", flat=True).distinct())
+    if not student_ids:
+        return []
 
-    by_student = defaultdict(list)
-    for score in qs:
-        by_student[score.student_id].append(score)
+    scores = AssessmentScore.objects.filter(
+        student_id__in=student_ids,
+        term__session_id=term.session_id,
+        term__number__lte=term.number,
+        subject__subject_type=Subject.SubjectType.SUBJECT,
+    ).select_related("student", "term")
+    if published_only:
+        scores = scores.filter(status=AssessmentScore.Status.PUBLISHED)
 
+    by_student: dict[int, dict[int, dict[int, Decimal]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
+    students = {}
+    for score in scores:
+        by_student[score.student_id][score.subject_id][score.term.number] = score_total(score)
+        students[score.student_id] = score.student
+
+    offered = offered_subject_map(student_ids, term.session_id)
     results = []
-    for student_id, scores in by_student.items():
-        computed = compute_student_result(student_id, term_id, scores)
-        student = scores[0].student
-        computed["student_name"] = student.full_name
-        computed["student_code"] = student.student_id
-        results.append(computed)
+    for student_id in student_ids:
+        subject_averages = []
+        current_total = Decimal("0")
+        current_count = 0
+        allowed = offered.get(student_id)
+        for subject_id, by_term in by_student.get(student_id, {}).items():
+            if allowed is not None and subject_id not in allowed:
+                continue
+            parts = [
+                by_term[number]
+                for number in range(1, term.number + 1)
+                if number in by_term
+            ]
+            if not parts:
+                continue
+            subject_averages.append(sum(parts, Decimal("0")) / len(parts))
+            if term.number in by_term:
+                current_total += by_term[term.number]
+                current_count += 1
+        if not subject_averages:
+            continue
+        sheet_average = (
+            sum(subject_averages, Decimal("0")) / len(subject_averages)
+        ).quantize(Decimal("0.01"))
+        student = students.get(student_id)
+        results.append(
+            {
+                "student_id": student_id,
+                "term_id": term_id,
+                "total": current_total,
+                "average": sheet_average,
+                "subject_count": current_count,
+                "student_name": student.full_name if student else "",
+                "student_code": student.student_id if student else "",
+            }
+        )
 
-    results.sort(key=lambda r: r["total"], reverse=True)
-
-    # Shared rank, next skipped (1, 2, 2, 4)
+    results.sort(key=lambda row: (row["average"], row["total"]), reverse=True)
     position = 0
-    last_total = None
+    last_average = None
     for index, row in enumerate(results, start=1):
-        if last_total is None or row["total"] != last_total:
+        if last_average is None or row["average"] != last_average:
             position = index
-            last_total = row["total"]
+            last_average = row["average"]
         row["position"] = position
     return results
 
@@ -479,6 +574,16 @@ def build_general_report(class_arm_id: int, term_id: int, published_only: bool =
         .order_by("full_name")
         .only("id", "full_name", "student_id")
     )
+    offered = offered_subject_map([student.id for student in students], term.session_id)
+    if any(allowed is not None for allowed in offered.values()):
+        used_ids = set()
+        for student in students:
+            allowed = offered[student.id]
+            if allowed is None:
+                used_ids.update(subject.id for subject in subjects)
+            else:
+                used_ids.update(allowed)
+        subjects = [subject for subject in subjects if subject.id in used_ids]
 
     qs = AssessmentScore.objects.filter(
         class_arm_id=class_arm_id, term_id=term_id
@@ -496,17 +601,22 @@ def build_general_report(class_arm_id: int, term_id: int, published_only: bool =
             "status": score.status,
         }
 
-    subject_count = len(subjects)
     rows = []
     for student in students:
         by_subject = scores_by_student.get(student.id, {})
+        allowed = offered.get(student.id)
         total = Decimal("0")
+        offered_count = 0
         cells: dict[str, dict] = {}
         for subject in subjects:
+            if allowed is not None and subject.id not in allowed:
+                cells[str(subject.id)] = {"offered": False}
+                continue
+            offered_count += 1
             cell = by_subject.get(subject.id)
             if cell:
                 total += Decimal(str(cell["total"]))
-                cells[str(subject.id)] = cell
+                cells[str(subject.id)] = {**cell, "offered": True}
             else:
                 cells[str(subject.id)] = {
                     "ca1": 0,
@@ -514,8 +624,9 @@ def build_general_report(class_arm_id: int, term_id: int, published_only: bool =
                     "exam": 0,
                     "total": 0,
                     "status": None,
+                    "offered": True,
                 }
-        average = (total / subject_count) if subject_count else Decimal("0")
+        average = (total / offered_count) if offered_count else Decimal("0")
         rows.append(
             {
                 "student_id": student.id,
@@ -527,14 +638,19 @@ def build_general_report(class_arm_id: int, term_id: int, published_only: bool =
             }
         )
 
-    rows.sort(key=lambda r: (-r["total"], r["student_name"]))
-    position = 0
-    last_total = None
-    for index, row in enumerate(rows, start=1):
-        if last_total is None or row["total"] != last_total:
-            position = index
-            last_total = row["total"]
-        row["position"] = position
+    ranked = {
+        row["student_id"]: row
+        for row in rank_class_arm(class_arm_id, term_id, published_only=published_only)
+    }
+    next_position = max((row["position"] for row in ranked.values()), default=0) + 1
+    for row in rows:
+        match = ranked.get(row["student_id"])
+        if match:
+            row["position"] = match["position"]
+            row["average"] = float(match["average"])
+        else:
+            row["position"] = next_position
+    rows.sort(key=lambda r: (r["position"], r["student_name"]))
 
     return {
         "session": {"id": term.session_id, "name": term.session.name},

@@ -97,11 +97,15 @@ export default function SubjectResultsPage() {
           (s) => s.subject_type !== "additional_assessment",
         );
         const assignmentList = unwrapList(assignmentData);
+        const assignedArmIds = new Set(assignmentList.map((a) => a.class_arm));
 
         const activeTerm = termList.find((t) => t.is_active) ?? termList[0];
         const initial: Record<number, CardState> = {};
         for (const level of levelList) {
-          const levelArms = armList.filter((a) => a.class_level === level.id);
+          let levelArms = armList.filter((a) => a.class_level === level.id);
+          if (isTeacher) {
+            levelArms = levelArms.filter((a) => assignedArmIds.has(a.id));
+          }
           const defaultArm =
             levelArms.find((a) => a.name.toUpperCase() === "A") ?? levelArms[0];
           initial[level.id] = {
@@ -227,7 +231,11 @@ export default function SubjectResultsPage() {
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {visibleLevels.map((level) => {
             const state = cardState[level.id] ?? { termId: "", armId: "" };
-            const levelArms = arms.filter((a) => a.class_level === level.id);
+            const assignedArmIds = new Set(assignments.map((item) => item.class_arm));
+            let levelArms = arms.filter((a) => a.class_level === level.id);
+            if (isTeacher) {
+              levelArms = levelArms.filter((a) => assignedArmIds.has(a.id));
+            }
             const selectedTerm = terms.find((t) => t.id === state.termId);
             const selectedArm = levelArms.find((a) => a.id === state.armId);
             const termLabel = (selectedTerm?.name || "TERM").toUpperCase();

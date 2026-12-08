@@ -19,6 +19,14 @@ def generate_temp_password(length: int = 12) -> str:
     return get_random_string(length)
 
 
+class StaffAccountActiveField(serializers.BooleanField):
+    """Login flag lives on User, not StaffProfile."""
+
+    def get_attribute(self, instance):
+        user = getattr(instance, "user", None)
+        return bool(getattr(user, "is_active", True))
+
+
 class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.SerializerMethodField()
 
@@ -184,6 +192,7 @@ class StaffProfileSerializer(serializers.ModelSerializer):
     )
     positions = PositionAssignmentSerializer(many=True, required=False)
     user = UserSerializer(read_only=True)
+    is_active = StaffAccountActiveField(required=False)
 
     class Meta:
         model = StaffProfile
@@ -194,6 +203,7 @@ class StaffProfileSerializer(serializers.ModelSerializer):
             "email",
             "password",
             "account_type",
+            "is_active",
             "full_name",
             "gender",
             "date_of_birth",
@@ -256,6 +266,35 @@ class StaffProfileSerializer(serializers.ModelSerializer):
                     )
         return attrs
 
+    def _apply_account_active(self, user, is_active: bool):
+        if is_active == user.is_active:
+            return
+        request = self.context.get("request")
+        if (
+            request is not None
+            and getattr(request.user, "is_authenticated", False)
+            and request.user.pk == user.pk
+            and not is_active
+        ):
+            raise serializers.ValidationError(
+                {"is_active": "You cannot deactivate the account you are signed in with."}
+            )
+        if not is_active and (user.username or "").lower() == "admin":
+            raise serializers.ValidationError(
+                {"is_active": "The primary admin account cannot be deactivated."}
+            )
+        if not is_active and user.account_type == AccountType.ADMIN:
+            others = (
+                User.objects.filter(account_type=AccountType.ADMIN, is_active=True)
+                .exclude(pk=user.pk)
+                .exists()
+            )
+            if not others:
+                raise serializers.ValidationError(
+                    {"is_active": "Keep at least one active admin account."}
+                )
+        user.is_active = is_active
+
     def _sync_positions(self, staff, positions):
         """Replace form-teacher (and provided) positions for this staff."""
         if positions is None:
@@ -302,6 +341,7 @@ class StaffProfileSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         positions = validated_data.pop("positions", [])
+        validated_data.pop("is_active", None)
         username = validated_data.pop("username")
         email = validated_data.pop("email")
         password = (
@@ -334,6 +374,7 @@ class StaffProfileSerializer(serializers.ModelSerializer):
         email = validated_data.pop("email", None)
         account_type = validated_data.pop("account_type", None)
         positions = validated_data.pop("positions", None)
+        is_active = validated_data.pop("is_active", serializers.empty)
         name_changed = "full_name" in validated_data
         phone_changed = "phone_number" in validated_data
 
@@ -355,6 +396,8 @@ class StaffProfileSerializer(serializers.ModelSerializer):
         if password:
             user.set_password(password)
             instance._temp_password = password
+        if is_active is not serializers.empty:
+            self._apply_account_active(user, bool(is_active))
         user.save()
 
         if positions is not None:

@@ -26,6 +26,7 @@ from academics.views import (
     ClassArmViewSet,
     ClassLevelViewSet,
     DepartmentViewSet,
+    SubjectOfferingViewSet,
     SubjectViewSet,
     TeacherAssignmentViewSet,
     TermViewSet,
@@ -64,6 +65,7 @@ router.register(r"class-levels", ClassLevelViewSet, basename="class-levels")
 router.register(r"class-arms", ClassArmViewSet, basename="class-arms")
 router.register(r"departments", DepartmentViewSet, basename="departments")
 router.register(r"subjects", SubjectViewSet, basename="subjects")
+router.register(r"subject-offerings", SubjectOfferingViewSet, basename="subject-offerings")
 router.register(r"teacher-assignments", TeacherAssignmentViewSet, basename="teacher-assignments")
 router.register(r"scores", AssessmentScoreViewSet, basename="scores")
 router.register(r"form-class", FormClassRecordViewSet, basename="form-class")

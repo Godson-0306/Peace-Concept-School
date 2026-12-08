@@ -16,8 +16,14 @@ type ClassArm = { id: number; name: string; label: string; class_level: number }
 type Term = {
   id: number;
   name: string;
+  session?: number;
   is_active: boolean;
   results_entry_open?: boolean;
+};
+type OfferingStudent = {
+  student: number;
+  configured: boolean;
+  subject_ids: number[];
 };
 type Subject = {
   id: number;
@@ -206,6 +212,7 @@ function ScoreSheetInner() {
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [noneTaking, setNoneTaking] = useState(false);
 
   useEffect(() => {
     if (!levelId || !subjectId || !termId || !armId) {
@@ -231,7 +238,27 @@ function ScoreSheetInner() {
             ),
           ]);
         if (cancelled) return;
-        const list = unwrapList(studentData);
+        const enrolled = unwrapList(studentData);
+        let list = enrolled;
+        let filteredOut = false;
+        if (term.session) {
+          try {
+            const offering = await apiJson<{ students?: OfferingStudent[] }>(
+              `/api/subject-offerings/?class_arm=${armId}&session=${term.session}`,
+            );
+            const byId = new Map(
+              (offering.students ?? []).map((row) => [row.student, row]),
+            );
+            list = list.filter((student) => {
+              const row = byId.get(student.id);
+              if (!row?.configured) return true;
+              return row.subject_ids.includes(subjectId);
+            });
+            filteredOut = list.length < enrolled.length;
+          } catch {
+            /* keep the full class when the subject list cannot be read */
+          }
+        }
         const existing = unwrapList(scoreData);
         const byStudent = new Map(existing.map((s) => [s.student, s]));
         const init: Record<number, { ca1: string; ca2: string; exam: string }> = {};
@@ -249,6 +276,7 @@ function ScoreSheetInner() {
         setTermName(term.name);
         setEntryOpen(Boolean(term.results_entry_open));
         setStudents(list);
+        setNoneTaking(filteredOut && list.length === 0);
         setScores(init);
         setError("");
       } catch (e) {
@@ -350,7 +378,9 @@ function ScoreSheetInner() {
 
       {students.length === 0 ? (
         <p className="rounded-2xl border border-[var(--line)] bg-white/90 px-5 py-8 text-sm text-[var(--muted)]">
-          No students in this class arm yet.
+          {noneTaking
+            ? "No students in this class are taking this subject."
+            : "No students in this class arm yet."}
         </p>
       ) : (
         <form
