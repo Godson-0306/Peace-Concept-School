@@ -161,6 +161,24 @@ class _SchoolStamp(Flowable):
         c.restoreState()
 
 
+def _report_asset_image(filename, width, height):
+    """Report artwork, drawn at the given box without altering the file."""
+    path = Path(__file__).resolve().parent / "assets" / filename
+    if not path.is_file():
+        return None
+    try:
+        return RLImage(
+            str(path),
+            width=width,
+            height=height,
+            kind="proportional",
+            mask="auto",
+            hAlign="CENTER",
+        )
+    except Exception:
+        return None
+
+
 def _principal_signature_flow(width, height):
     staff = (
         StaffProfile.objects.select_related("user")
@@ -835,11 +853,15 @@ def build_report_card_pdf(student, term) -> bytes:
     )
     story.append(Spacer(1, 4 * mm))
 
-    signature = _principal_signature_flow(42 * mm, 14 * mm) or Paragraph(
+    signature = _report_asset_image(
+        "principal-signature.png", 52 * mm, 14 * mm
+    ) or _principal_signature_flow(42 * mm, 14 * mm) or Paragraph(
         "______________________________",
         styles["small"],
     )
-    stamp = _SchoolStamp(22 * mm)
+    stamp = _report_asset_image("school-stamp.png", 46 * mm, 29 * mm) or _SchoolStamp(
+        22 * mm
+    )
     sig = Table(
         [
             [signature, stamp],
